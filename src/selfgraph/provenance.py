@@ -114,6 +114,7 @@ async def record_source(
     unfinished: bool = False,
     waits: bool = False,
     rechunk: bool = True,
+    restated: bool = False,
 ) -> tuple[str, list[Evidence], dict[str, Any]]:
     """Write the source, content-addressed version, and chunks, leaving the version unlinked until link_version.
 
@@ -132,6 +133,7 @@ async def record_source(
     @param unfinished (bool): mark the version unfinished until link_version, so code.index resumes a stopped write.
     @param waits (bool): the text is saved without its facts, so the version is marked waiting for them.
     @param rechunk (bool): write the source and the passages; False when an earlier save stored them.
+    @param restated (bool): the text that waits states the source again, so its build retires what it no longer yields.
     @return (tuple[str, list[Evidence], dict[str, Any]]): the source version id, one source-level evidence (chunk_id
         None), and the version row as written.
     """
@@ -146,7 +148,8 @@ async def record_source(
     marks = {k: True for k, held in (("incomplete", incomplete), ("unfinished", unfinished)) if held}
     waiting = {}
     if waits:
-        waiting = _waiting_fields(parsed_text, split, chunking, sizes, created_at, failed_in_part(stored or {}))
+        partial = restated or failed_in_part(stored or {})
+        waiting = _waiting_fields(parsed_text, split, chunking, sizes, created_at, partial)
     if stored is None:
         await runner.upsert_node(
             ns,
@@ -221,7 +224,7 @@ def _waiting_fields(
     @param chunking (Chunking): how it was split.
     @param sizes (tuple[int, int] | None): the chunk size and overlap, or None for the defaults.
     @param since (datetime): when it was saved.
-    @param partial (bool): the version holds the facts of an extraction that failed in part.
+    @param partial (bool): the version holds facts that its next extraction finishes or replaces.
     @return (dict[str, Any]): the version properties.
     """
     gaps, end = [], 0

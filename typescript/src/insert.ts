@@ -246,6 +246,8 @@ export interface SyncOptions {
   event_time?: Record<string, DateTimeInput> | null | undefined;
   /** Each source id with the extra properties to store on its source, as insert.text takes it. */
   metadata?: Record<string, JsonObject> | null | undefined;
+  /** "later" to save each changed text without extracting it, as insert.text takes it; an unchanged text is then left as it is even when the extraction settings changed. */
+  facts?: "later" | null | undefined;
 }
 
 const SYNC_PAGE = 100;
@@ -283,6 +285,7 @@ const SYNC_KEYS = keysOf<SyncOptions>({
   dry_run: true,
   event_time: true,
   metadata: true,
+  facts: true,
 });
 
 /**
@@ -370,6 +373,23 @@ function fingerprint(
  */
 function fresh(stored: Props | null, settings: string): boolean {
   return !stored?.incomplete && stored?.extraction_fingerprint === settings;
+}
+
+/**
+ * Refuse a facts option that is a text other than "later", or one with settings that a later build would not see.
+ *
+ * @param options (InsertTextOptions | SyncOptions): the call's options.
+ */
+export function requireLater(options: InsertTextOptions | SyncOptions): void {
+  const { instructions, prompts, schema, schema_mode, resolver, contradiction, extraction } = options;
+  const perCall = [instructions, prompts, schema, schema_mode, resolver, contradiction, extraction];
+  const restate = !("restate" in options) || options.restate !== false;
+  if (options.facts !== "later" || !restate || perCall.some((option) => option != null)) {
+    throw new ValidationError(
+      'facts takes the facts to store or "later", which uses the settings of the graph that builds them and no instructions, prompts, schema, schema_mode, resolver, contradiction, extraction, or restate',
+      { field: "facts" },
+    );
+  }
 }
 
 /**
@@ -642,6 +662,8 @@ export interface Provenance {
   warnings: InsertWarning[];
   replace_source: boolean;
   restated?: boolean;
+  /** The caller chose restate false, so nothing this version stated is retired. */
+  keeps?: boolean;
   chunking?: Chunking;
   fingerprint?: string | null;
   held?: Set<string> | null;
@@ -915,7 +937,7 @@ export class Insert {
    * @internal
    *
    * @param facts (ParsedExtraction): the parsed facts.
-   * @param source (Provenance): the source and provenance fields, the warnings to report, restated, set by a writer that restates the whole source so when the text's version is already stored replace_source retires what it no longer yields, and held, the lowercased names an item dropped from extraction named, whose facts an incomplete version keeps (null keeps every fact of an incomplete version), held_titles, the lowercased titles of the decisions dropped for their actor's name, whose stored decisions such a version keeps too, and held_facts, the extracted facts whose quote failed the check, reported with the result; what older versions stated between the same entities is not retired.
+   * @param source (Provenance): the source and provenance fields, the warnings to report, restated, set by a writer that restates the whole source so when the text's version is already stored replace_source retires what it no longer yields (a text that waits keeps it for the insert of its facts, which then retires what that text stated before and no longer yields), and held, the lowercased names an item dropped from extraction named, whose facts an incomplete version keeps (null keeps every fact of an incomplete version), held_titles, the lowercased titles of the decisions dropped for their actor's name, whose stored decisions such a version keeps too, and held_facts, the extracted facts whose quote failed the check, reported with the result; what older versions stated between the same entities is not retired.
    * @param schema (ParsedSchema | null): the per-call schema, or null for the graph's.
    * @param schemaMode (SchemaMode | null): the per-call schema mode, or null for the graph's.
    * @param resolver (EntityResolver | ResolverMode | null): the per-call entity resolver, or null for the graph's.
@@ -1022,7 +1044,7 @@ export class Insert {
       let sourceVersion: string | null = null;
       let baseEvidence: Evidence[] = [];
       let recorded: Props | null = null;
-      const restates = source.restated === true && before !== null;
+      const restates = source.restated === true && before !== null && !source.waits;
       const incomplete = source.warnings.some((w) => w.code === "extraction_partial_failure" && w.chunk_id !== null);
       if (source.source_id !== null) {
         [sourceVersion, baseEvidence, recorded] = await recordSource(tx, ns, {
@@ -1152,7 +1174,7 @@ export class Insert {
       let diff: SourceDiff | null = null;
       let withheld = false;
       const completes =
-        !(incomplete || source.waits) &&
+        !(incomplete || source.waits || source.keeps) &&
         ops.failedInPart(before) &&
         (source.replace_source === true || (sourceVersion !== null && had.includes(sourceVersion)));
       if ((source.replace_source || completes) && source.source_id !== null && sourceVersion !== null) {
@@ -1181,7 +1203,7 @@ export class Insert {
           caps,
           completes,
         });
-        if (source.replace_source) diff = restatedDiff;
+        if (source.replace_source || saidAt !== null) diff = restatedDiff;
         found.splice(0, found.length, ...(await ops.recheckValueChanges(tx, ns, preferences, found)), ...notes);
       }
       await reviveResaved(tx, ns, source, sourceVersion, createdAt);
@@ -1192,7 +1214,9 @@ export class Insert {
         const { source_id: linked, fingerprint = null, waits } = source;
         const fields = versionFields(source.metadata, source.default_event_time);
         const partly = incomplete || withheld;
-        const error = partialError(source.warnings, this.setup.redact);
+        const late = withheld && saidAt !== null;
+        const error = late ? ops.CANNOT_RETIRE : partialError(source.warnings, this.setup.redact);
+        if (late) found.push(ops.cannotRetire(source.source_id));
         await linkVersion(tx, ns, linked, sourceVersion, fingerprint, partly, fields, waits, recorded, error);
       }
       log(
@@ -1443,16 +1467,7 @@ export class Insert {
       );
     }
     const later = typeof options.facts === "string";
-    if (later) {
-      const { instructions, prompts, schema, schema_mode, resolver, contradiction, extraction } = options;
-      const perCall = [instructions, prompts, schema, schema_mode, resolver, contradiction, extraction];
-      if (options.facts !== "later" || !restate || perCall.some((option) => option != null)) {
-        throw new ValidationError(
-          'facts takes the facts to store or "later", which uses the settings of the graph that builds them and no instructions, prompts, schema, schema_mode, resolver, contradiction, extraction, or restate',
-          { field: "facts" },
-        );
-      }
-    }
+    if (later) requireLater(options);
     requireJsonMapping("metadata", options.metadata);
     if (options.resolver != null) this.resolverFor(options.resolver);
     if (options.extraction != null) this.extractionFor(options.extraction);
@@ -1514,6 +1529,7 @@ export class Insert {
           warnings: [...redactedWarning(secrets + found, hidden + held, percent), ...missed],
           replace_source: replaceSource,
           restated: replaceSource && restate,
+          keeps: !restate,
           chunking,
           fingerprint: settings,
           sizes,
@@ -1558,6 +1574,7 @@ export class Insert {
         chunking,
         sizes,
         waits: true,
+        restated,
       };
       return this.apply(parseOrThrow(Extraction, {}, "facts"), source, null, null, null, null);
     }
@@ -1658,7 +1675,15 @@ export class Insert {
       const held = retryFailed ? undefined : rows.find((row) => ops.claimed(row) && row.facts_state === "failed");
       const ahead = held === undefined ? rows : rows.slice(0, rows.indexOf(held));
       const todo = ahead.filter((row) => retryFailed || row.facts_state === "waiting");
-      return this.buildAll(todo, held ?? null, atOnce, limit);
+      const kept = todo.filter((row) => this.graph.adds_only && (row.facts_json as string).includes(ops.CANNOT_RETIRE));
+      const built = await this.buildAll(
+        todo.filter((row) => !kept.includes(row)),
+        held ?? null,
+        atOnce,
+        limit,
+      );
+      built.warnings.unshift(...kept.map((row) => ops.cannotRetire(row.source_id as string)));
+      return built;
     });
   }
 
@@ -1897,6 +1922,8 @@ export class Insert {
     requireBool("dry_run", dryRun);
     const chunking = textOptions.chunking ?? "tokens";
     requireChunking(chunking);
+    const later = textOptions.facts != null;
+    if (later) requireLater(textOptions);
     const sizes = chunkSizes(textOptions.chunk_size, textOptions.chunk_overlap);
     const rules = this.rules(textOptions.redact);
     for (const [sourceId, text] of Object.entries(sources)) {
@@ -1924,11 +1951,11 @@ export class Insert {
     const given = Object.keys(sources)
       .filter((sourceId) => sources[sourceId] != null)
       .sort(comparePy);
-    const unchanged = (sourceId: string, stored: Props | null): boolean => {
+    const unchanged = (sourceId: string, stored: Props | null, done = fresh(stored, settings)): boolean => {
       const fields = versionFields(extras.get(sourceId) ?? null, times.get(sourceId) ?? null);
       const applied = appliedFields(stored);
       return (
-        fresh(stored, settings) &&
+        done &&
         (!times.has(sourceId) || fields.event_time === applied.event_time) &&
         (!extras.has(sourceId) || fields.metadata_json === applied.metadata_json)
       );
@@ -1980,7 +2007,8 @@ export class Insert {
       const [current, stored]: [string[], Props | null] =
         only?.id === version ? [[version], only] : await this.storedVersion(sourceId, version);
       const same = current.length === 1 && current[0] === version;
-      if (old === null && same && !force && unchanged(sourceId, stored)) {
+      const done = later ? await this.saved(stored, sizes) : undefined;
+      if (old === null && same && !force && unchanged(sourceId, stored, done)) {
         entry(sourceId, "unchanged", version);
         continue;
       }
@@ -2034,7 +2062,7 @@ export class Insert {
         ...retiredNotes(sourceId, result.warnings, result.source_diff?.retired.length ?? 0, "no longer states them"),
       );
       const before = stored?.extraction_fingerprint as string | null | undefined;
-      if (same && !force && !stored?.incomplete && before && before !== settings) {
+      if (same && !force && !later && !stored?.incomplete && before && before !== settings) {
         changed.push(before);
       }
     }

@@ -399,11 +399,11 @@ type JsonList = Record<string, unknown>[];
  * @param always (string | null): the code whose warnings are never cut.
  * @return (Record<string, unknown>[]): at most DEFAULT_PAGE_LIMIT warnings, or more when the kept ones are more.
  */
-function firstWarnings(warnings: JsonList, always: string | null = null): JsonList {
+function firstWarnings(warnings: JsonList, always: readonly string[] = []): JsonList {
   const keep = new Set<number>();
   const codes = new Set<unknown>();
   warnings.forEach((warning, index) => {
-    if (!codes.has(warning.code) || warning.code === always) {
+    if (!codes.has(warning.code) || always.includes(warning.code as string)) {
       codes.add(warning.code);
       keep.add(index);
     }
@@ -516,7 +516,7 @@ export function boundedSync(data: Record<string, unknown>, fullResult = false): 
     }
   }
   const warnings = data.warnings as JsonList;
-  const kept = firstWarnings(warnings, "source_failed");
+  const kept = firstWarnings(warnings, ["source_failed", "facts_failed"]);
   truncated ||= kept.length < warnings.length;
   return {
     ...data,
@@ -665,11 +665,11 @@ export const TOOLS: Tool[] = [
   tool({
     name: "check_readiness",
     description:
-      "Check the graph can answer before relying on it: whether the store is reachable and the namespace holds " +
+      "Check the graph can answer: whether the store is reachable and the namespace holds " +
       "entities, the counts of entities, relations, preferences, decisions, and sources, entities and relations by " +
       "type, and lint (orphan entities, relations with no evidence, decisions with a retired step, types the schema " +
-      "does not declare, unresolved placeholders). The report includes tiers: when tiers.extraction is not llm, the " +
-      "server extracts nothing useful from plain text, so pass facts.",
+      "does not declare, unresolved placeholders, sources whose facts wait or failed). When " +
+      "tiers.extraction is not llm, the server extracts nothing useful from plain text, so pass facts.",
     input: {},
     run: async (g) => {
       const report = await g.readiness();
@@ -824,12 +824,17 @@ export const TOOLS: Tool[] = [
       replace_source: z.boolean().default(false),
       chunking: z.enum(CHUNKINGS).default("tokens"),
       facts: factsInput.nullish(),
+      facts_later: z.boolean().default(false),
       force: z.boolean().default(false),
       restate: z.boolean().default(true),
       full_result: z.boolean().default(false),
     },
     run: async (g, a) => {
       checkWritePolicy(g, a);
+      if (a.facts_later && a.facts != null) {
+        const message = "facts_later saves a text without facts, so pass facts or facts_later";
+        throw new ValidationError(message, { field: "facts_later" });
+      }
       return boundedInsert(
         toJsonable(
           surfaced(
@@ -845,7 +850,7 @@ export const TOOLS: Tool[] = [
               schema_mode: a.schema_mode,
               instructions: a.instructions as ExtractionInstructions | null | undefined,
               prompts: a.prompts as ExtractionPrompts | null | undefined,
-              facts: a.facts as FactsInput | null | undefined,
+              facts: a.facts_later ? "later" : (a.facts as FactsInput | null | undefined),
               force: a.force,
               restate: a.restate,
             }),
@@ -853,6 +858,20 @@ export const TOOLS: Tool[] = [
         ) as Record<string, unknown>,
         a.full_result,
       );
+    },
+  }),
+  tool({
+    name: "build_facts",
+    description: "Store the facts of texts saved with facts_later.",
+    input: {
+      limit: safeInt().min(1).nullish(),
+      at_once: safeInt().min(1).default(1),
+      retry_failed: z.boolean().default(false),
+      full_result: z.boolean().default(false),
+    },
+    run: async (g, { full_result, ...options }) => {
+      const built = toJsonable(surfaced(await g.insert.buildFacts(options)));
+      return boundedSync(built as Record<string, unknown>, full_result);
     },
   }),
   tool({
@@ -2210,6 +2229,7 @@ const CORE = [
   "find_path",
   "insert_facts",
   "insert_text",
+  "build_facts",
   "graph_diff",
   "list_namespaces",
   "use_namespace",
@@ -2249,6 +2269,7 @@ const NULLABLE = ["get_schema", "get_entity", "get_relation", "get_preference", 
 const IDEMPOTENT = [
   "insert_facts",
   "upsert_facts",
+  "build_facts",
   "index_code",
   "sync_folder",
   "maintenance_prune",

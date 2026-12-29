@@ -480,8 +480,8 @@ WARNING_HINTS: dict[str, str] = {
     "stored_kept": (
         "An insert gave a stored record other values and the stored ones stayed, because a decision was written by "
         "hand and a source states others, the record changed after the facts were exported, or the `core` tool "
-        "profile cannot change a stored decision. Ask the user which hold, and update the record if the insert was "
-        "right."
+        "profile cannot change a stored decision or retire a fact. Ask the user which hold, and update the record if "
+        "the insert was right."
     ),
     "certified_kept": (
         "A certified relation stayed current where a contradiction or a replaced source would have retired "
@@ -610,6 +610,22 @@ WARNING_HINTS: dict[str, str] = {
     ),
 }
 _MCP_WARNING_HINTS: dict[str, str] = {
+    "facts_failed": (
+        "The facts of a source could not be extracted, so it keeps its text and its passages but none of its facts. "
+        "The message names the source and the failure. Fix the cause, then call `build_facts` with `retry_failed` "
+        "true; without it, a failed source is left out."
+    ),
+    "facts_claimed": (
+        "Another build, one that still runs or one that was stopped, holds sources that this build skipped, so the "
+        "graph is not complete. The message says how many and when they are free again. Call `build_facts` again "
+        "then, and tell the user that these facts are missing until that time; `check_readiness` lists the sources."
+    ),
+    "build_stopped": (
+        "`build_facts` stopped after three failed sources in a row, since a provider that is down would fail and "
+        "charge for every source. The sources it did not try keep waiting. Fix the cause the `facts_failed` warnings "
+        "name, or ask the user to, then call `build_facts` again, with `retry_failed` true to build the failed ones "
+        "too."
+    ),
     "basic_extraction": (
         "Text was extracted with the built-in regex extractor, without an LLM. Pass the entities and relations you "
         "see in the text as `facts` to `insert_text`; nothing is extracted then."

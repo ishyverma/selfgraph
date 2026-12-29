@@ -87,7 +87,7 @@ export async function insertVersion(
  *
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
- * @param args ({ source_id: string; parsed_text: string | null; media_type: string; metadata: JsonObject | null; created_at: Date; event_time?: Date | null; chunking?: Chunking; incomplete?: boolean; sizes?: [number, number] | null; version?: string | null; unfinished?: boolean; waits?: boolean; rechunk?: boolean }): the source id, parsed text, or null for insert.facts, media type, metadata, insert timestamp (content stored before keeps every field of its first insert), the time the content took effect, "markdown" chunking to split on headings and store each chunk's section, whether a chunk failed extraction, which marks the version incomplete until linkVersion, the chunk size and overlap from chunkSizes, or null for the defaults, the version id from insertVersion, or null for the one of the text, whether to mark the version unfinished until linkVersion, so code.index resumes a stopped write, and whether the text is saved without its facts, which marks the version waiting for them, and false for rechunk when the passages are stored already.
+ * @param args ({ source_id: string; parsed_text: string | null; media_type: string; metadata: JsonObject | null; created_at: Date; event_time?: Date | null; chunking?: Chunking; incomplete?: boolean; sizes?: [number, number] | null; version?: string | null; unfinished?: boolean; waits?: boolean; rechunk?: boolean; restated?: boolean }): the source id, parsed text, or null for insert.facts, media type, metadata, insert timestamp (content stored before keeps every field of its first insert), the time the content took effect, "markdown" chunking to split on headings and store each chunk's section, whether a chunk failed extraction, which marks the version incomplete until linkVersion, the chunk size and overlap from chunkSizes, or null for the defaults, the version id from insertVersion, or null for the one of the text, whether to mark the version unfinished until linkVersion, so code.index resumes a stopped write, and whether the text is saved without its facts, which marks the version waiting for them, false for rechunk when the passages are stored already, and restated for a text that waits and states the source again, so its build retires what it no longer yields.
  * @return ([string, Evidence[], Props]): the source version id, the base evidence, and the version row as written.
  */
 export async function recordSource(
@@ -107,6 +107,7 @@ export async function recordSource(
     unfinished?: boolean;
     waits?: boolean;
     rechunk?: boolean;
+    restated?: boolean;
   },
 ): Promise<[string, Evidence[], Props]> {
   const sourceId = args.source_id;
@@ -127,7 +128,7 @@ export async function recordSource(
   const split = args.rechunk === false ? [] : chunkBy(text, chunking, sizes);
   let stored = await runner.getNode(ns, L_SOURCE_VERSION, sv);
   const waiting = args.waits
-    ? waitingFields(text, split, chunking, sizes, args.created_at, ops.failedInPart(stored))
+    ? waitingFields(text, split, chunking, sizes, args.created_at, args.restated === true || ops.failedInPart(stored))
     : {};
   if (stored === null) {
     stored = {
@@ -197,7 +198,7 @@ async function writeChunks(runner: GraphPrimitives, ns: string, version: string,
  * @param chunking (Chunking): how it was split.
  * @param sizes ([number, number] | null): the chunk size and overlap, or null for the defaults.
  * @param since (Date): when it was saved.
- * @param partial (boolean): the version holds the facts of an extraction that failed in part.
+ * @param partial (boolean): the version holds facts that its next extraction finishes or replaces.
  * @return (object): the version properties.
  */
 function waitingFields(

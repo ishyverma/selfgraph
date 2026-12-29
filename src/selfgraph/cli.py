@@ -85,7 +85,7 @@ from .errors import (
     split_scheme,
     surface_hint,
 )
-from .extraction.chunking import CHUNKINGS
+from .extraction.chunking import CHUNKINGS, _require_count
 from .ids import _has_surrogate
 from .llm.base import summarize_error
 from .mcp.server import bounded_code_index, bounded_impact, bounded_sync, require_read
@@ -1647,17 +1647,30 @@ async def _sync_files(graph, args, folder: Path, scan: FolderScan, changed: Coll
             chunk_overlap=args.chunk_overlap,
             force=args.force,
             dry_run=args.dry_run,
+            facts="later" if args.facts_later else None,
         )
+        if args.facts_later and not args.dry_run:
+            result = _with_facts(result, await graph.insert.build_facts(at_once=args.at_once))
     finally:
         _HOLD_LOGGED.reset(held)
+    _log_warnings(surfaced(result), "files")
+    return result
+
+
+def _log_warnings(result: SyncResult, noun: str) -> None:
+    """Print each warning of a sync or a build on stderr, once for the sources that share it.
+
+    @param result (SyncResult): the result, with its warnings worded for the CLI.
+    @param noun (str): what the sources are called in the count.
+    @return (None): nothing.
+    """
     sources: dict[tuple[str, str], set[str | None]] = {}
-    for w in surfaced(result).warnings:
+    for w in result.warnings:
         sources.setdefault((w.code, w.message), set()).add(w.source_id)
     for (code, message), given in sources.items():
-        files = len(given - {None})
-        text = f"{files} files: {message}" if files > 1 else message
+        count = len(given - {None})
+        text = f"{count} {noun}: {message}" if count > 1 else message
         logging.getLogger("selfgraph").warning("%s: %s", code, text, extra={"code": code})
-    return result
 
 
 async def _still_current(graph, args, folder: Path, scan: FolderScan) -> None:
@@ -1682,6 +1695,40 @@ async def _still_current(graph, args, folder: Path, scan: FolderScan) -> None:
         )
 
 
+def _with_facts(saved: SyncResult, built: SyncResult) -> SyncResult:
+    """Fold what a build of the waiting sources wrote into the sync that saved them.
+
+    @param saved (SyncResult): the sync that saved the changed texts without their facts.
+    @param built (SyncResult): the build after it, which also takes what an earlier run left waiting.
+    @return (SyncResult): one entry per source, with the insert result of its facts, and every warning.
+    """
+    sources = {source.source_id: source for source in saved.sources}
+    for source in built.sources:
+        before = sources.get(source.source_id)
+        diff = None if before is None else before.source_diff
+        if before is not None and source.status != "failed":
+            source.status = "updated" if before.status == "unchanged" else before.status
+        source.source_diff = diff if source.result is None else _built_diff(diff or SourceDiff(), source.result)
+        sources[source.source_id] = source
+    ordered = sorted(sources.values(), key=lambda source: source.source_id)
+    return SyncResult(sources=ordered, warnings=[*saved.warnings, *built.warnings])
+
+
+def _built_diff(saved: SourceDiff, built: InsertResult) -> SourceDiff:
+    """Add what a build stated to the diff of the save before it, which retired all the old text stated.
+
+    @param saved (SourceDiff): the diff of the save, empty for a source an earlier run saved.
+    @param built (InsertResult): the insert result of the build.
+    @return (SourceDiff): the relations the new text added and kept, and the ones only the old text stated.
+    """
+    if built.source_diff is not None:
+        return built.source_diff
+    stated = {relation.id for relation in built.relations}
+    kept = {*saved.kept, *stated.intersection(saved.retired)}
+    retired = [rid for rid in saved.retired if rid not in stated]
+    return SourceDiff(kept=sorted(kept), added=sorted(stated - kept), retired=retired)
+
+
 def _changed_line(status: str, name: str, diff: SourceDiff | None) -> str:
     """One line for a source a sync or code index changed: its status, id, and relation counts.
 
@@ -1695,13 +1742,17 @@ def _changed_line(status: str, name: str, diff: SourceDiff | None) -> str:
 
 
 def _check_watch(args) -> None:
-    """Refuse --watch-interval without --watch.
+    """Refuse --watch-interval without --watch, and --at-once below 1 or on a sync that does not save its texts first.
 
     @param args (argparse.Namespace): the parsed sync or code index command.
     @return (None): returns when the flags agree; raises ValidationError otherwise.
     """
     if args.watch_interval is not None and not args.watch:
         raise ValidationError("--watch-interval needs --watch", field="watch_interval")
+    at_once = getattr(args, "at_once", 1)
+    _require_count("at_once", at_once, minimum=1, named=True)
+    if at_once != 1 and not args.facts_later:
+        raise ValidationError("--at-once needs --facts-later", field="at_once")
 
 
 async def _watch(graph, args) -> AsyncIterator[str]:
@@ -1762,6 +1813,18 @@ async def _sync(graph, args):
         return bounded_sync(to_jsonable(result), args.full_result)
     async for line in _watch(graph, args):
         print(line, flush=True)
+
+
+async def _build_facts(graph, args):
+    """Build the facts of the texts that wait for them.
+
+    @param graph (SelfGraph): the open graph.
+    @param args (argparse.Namespace): the parsed build-facts command.
+    @return (dict[str, Any]): the result with each insert result cut as the MCP tool cuts it, unless --full-result.
+    """
+    built = await graph.insert.build_facts(limit=args.limit, at_once=args.at_once, retry_failed=args.retry_failed)
+    _log_warnings(surfaced(built), "sources")
+    return bounded_sync(to_jsonable(built), args.full_result)
 
 
 def _synced(result: dict[str, Any] | None) -> bool:
@@ -2069,6 +2132,15 @@ def _add_call_overrides(p: argparse.ArgumentParser) -> None:
         help="entity resolution for this insert (default: the global --resolver)",
     )
     _add_contradiction(p)
+
+
+def _add_at_once(p: argparse.ArgumentParser) -> None:
+    """Add the option that sets how many texts a build extracts at the same time.
+
+    @param p (argparse.ArgumentParser): the subcommand parser.
+    @return (None): nothing.
+    """
+    p.add_argument("--at-once", type=int, default=1, help="texts to extract at the same time (default 1)")
 
 
 def _add_chunking(p: argparse.ArgumentParser) -> None:
@@ -2807,6 +2879,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     it.add_argument("--facts", help="a facts JSON file to store with the text instead of extracting, or '-' for stdin")
     it.add_argument(
+        "--facts-later",
+        action="store_true",
+        help="save the text, which search finds at once, and leave its facts to build-facts",
+    )
+    it.add_argument(
         "--no-restate",
         dest="restate",
         action="store_false",
@@ -2824,6 +2901,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_call_overrides(it)
 
     async def insert_text(g, a):
+        if a.facts_later and a.facts is not None:
+            message = "--facts-later saves a text without facts, so pass --facts or --facts-later"
+            raise ValidationError(message, field="facts_later")
         if a.text != "-" and os.path.isfile(a.text):
             _note(
                 a,
@@ -2842,7 +2922,7 @@ def build_parser() -> argparse.ArgumentParser:
                 chunking=a.chunking,
                 chunk_size=a.chunk_size,
                 chunk_overlap=a.chunk_overlap,
-                facts=None if a.facts is None else read_json(a.facts, "facts"),
+                facts="later" if a.facts_later else None if a.facts is None else read_json(a.facts, "facts"),
                 force=a.force,
                 restate=a.restate,
             )
@@ -2968,9 +3048,28 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print each insert result in full instead of the first 50 ids of each list and their counts",
     )
+    sy.add_argument(
+        "--facts-later",
+        action="store_true",
+        help="save every changed file first, so search finds them all at once, then extract their facts",
+    )
+    _add_at_once(sy)
     _add_chunking(sy)
     _add_call_overrides(sy)
     sy.set_defaults(func=_sync, passed=_synced)
+    bf = sub.add_parser(
+        "build-facts",
+        help="extract and store the facts of the texts saved with --facts-later; exits 1 when a source failed",
+    )
+    bf.add_argument("--limit", type=int, help="most sources to build (default all that wait)")
+    bf.add_argument("--retry-failed", action="store_true", help="also build the sources whose extraction failed")
+    bf.add_argument(
+        "--full-result",
+        action="store_true",
+        help="print each insert result in full instead of the first 50 ids of each list and their counts",
+    )
+    _add_at_once(bf)
+    bf.set_defaults(func=_build_facts, passed=_synced)
 
     code = sub.add_parser("code", help="index source code into the graph, or follow its calls").add_subparsers(
         dest="action", required=True
